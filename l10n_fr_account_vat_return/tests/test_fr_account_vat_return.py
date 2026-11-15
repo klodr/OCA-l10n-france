@@ -3,7 +3,9 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime
+from unittest import mock
 
 from dateutil.relativedelta import relativedelta
 
@@ -11,6 +13,36 @@ from odoo import Command, fields
 from odoo.exceptions import UserError
 from odoo.tests import tagged
 from odoo.tests.common import TransactionCase
+
+
+@contextmanager
+def _keep_exempt_sale_tax_inactive(env):
+    """Create the test companies without re-activating the sale exemption tax.
+
+    The French chart of l10n_fr_account_oca ships the 0% exempt sale tax
+    disabled by default: with account_tax_unece, an active sale VAT tax of
+    UNECE category E needs a VAT exemption reason code that the chart does not
+    set. The helper that builds the test companies activates all the taxes;
+    this keeps that one tax as the chart delivers it.
+    """
+    tax_class = type(env["account.tax"])
+    orig_write = tax_class.write
+
+    def write(self, vals):
+        if vals.get("active"):
+            exempt = self.filtered(
+                lambda tax: (
+                    not tax.active
+                    and tax.type_tax_use == "sale"
+                    and tax.unece_categ_id.code == "E"
+                    and not tax.unece_vatex_id
+                )
+            )
+            self -= exempt
+        return orig_write(self, vals) if self else True
+
+    with mock.patch.object(tax_class, "write", write):
+        yield
 
 
 @tagged("post_install", "-at_install")
@@ -24,12 +56,15 @@ class TestFrAccountVatReturn(TransactionCase):
         cls.before_start_date = cls.start_date + relativedelta(days=-1)
         cls.end_date = cls.start_date + relativedelta(day=31)
         cls.first_creation_date = fields.Date.from_string("2022-01-01")
-        cls.on_invoice_company = cls.env["res.company"]._test_fr_vat_create_company(
-            company_name="FR Company VAT on_invoice", fr_vat_exigibility="on_invoice"
-        )
-        cls.on_payment_company = cls.env["res.company"]._test_fr_vat_create_company(
-            company_name="FR Company VAT on_payment", fr_vat_exigibility="on_payment"
-        )
+        with _keep_exempt_sale_tax_inactive(cls.env):
+            cls.on_invoice_company = cls.env["res.company"]._test_fr_vat_create_company(
+                company_name="FR Company VAT on_invoice",
+                fr_vat_exigibility="on_invoice",
+            )
+            cls.on_payment_company = cls.env["res.company"]._test_fr_vat_create_company(
+                company_name="FR Company VAT on_payment",
+                fr_vat_exigibility="on_payment",
+            )
 
     def _check_vat_return_result(self, vat_return, box_result, move_result):
         box2value = {}
